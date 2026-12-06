@@ -72,9 +72,14 @@ jobs:
       - name: Prepare files (official apk repos + first-boot script)
         run: |
           # --- Pin official apk repositories into the image ---
-          # `apk update` works out of the box. The third-party mirror
-          # (vsean) shipped a dead "video" feed that broke every update;
-          # official has no video feed at all, so ship only the real 6.
+          # NOTE: writing files/etc/apk/repositories.d/distfeeds.list here alone is
+          # NOT enough - OpenWrt's base-files regenerates distfeeds.list during
+          # image assembly from the feeds config, overwriting our copy with the
+          # third-party mirror (vsean). That mirror shipped a dead "video" feed
+          # which broke every `apk update`. So the REAL fix is in the first-boot
+          # script below, which rewrites distfeeds.list on every first boot AND
+          # after every factory reset (uci-defaults re-runs on firstboot).
+          # We still drop a copy here as a best-effort default image state.
           mkdir -p openwrt/files/etc/apk/repositories.d
           cat > openwrt/files/etc/apk/repositories.d/distfeeds.list <<EOF
           https://downloads.immortalwrt.org/releases/${IWRT_VER#v}/targets/ramips/mt7621/packages/packages.adb
@@ -84,32 +89,48 @@ jobs:
           https://downloads.immortalwrt.org/releases/${IWRT_VER#v}/packages/mipsel_24kc/routing/packages.adb
           https://downloads.immortalwrt.org/releases/${IWRT_VER#v}/packages/mipsel_24kc/telephony/packages.adb
           EOF
-          echo "=== Pinned official repos ==="
+          echo "=== Pinned official repos (image default) ==="
           cat openwrt/files/etc/apk/repositories.d/distfeeds.list
 
-          # --- uci-defaults runs once on first boot, then renames to .done ---
+          # --- uci-defaults runs on first boot AND after factory reset ---
+          # Unquoted heredoc so ${IWRT_VER#v} expands to the concrete version
+          # (e.g. 25.12.2) at build time; the device script itself gets literal URLs.
           mkdir -p openwrt/files/etc/uci-defaults
-          cat > openwrt/files/etc/uci-defaults/99-setup-bypass-router <<'EOF'
+          cat > openwrt/files/etc/uci-defaults/99-setup-bypass-router <<EOF
           #!/bin/sh
-          # 旁路由基础配置脚本
-          # 放置路径：/etc/uci-defaults/99-setup-bypass-router
-          # 首次启动自动执行，执行后自动标记为 .done 后缀，不会重复运行
-          # 1. 配置 LAN 口静态网络参数
+          # 首次启动/恢复出厂后自动执行，执行后系统自动加 .done 后缀
+          # 1. 固化官方 apk 源（构建阶段 base-files 会把 distfeeds.list 覆盖成 vsean，
+          #    所以必须在这里重写；官方源没有 video 坏源，apk update 一次通过）
+          mkdir -p /etc/apk/repositories.d
+          cat > /etc/apk/repositories.d/distfeeds.list <<SRCEOF
+          https://downloads.immortalwrt.org/releases/${IWRT_VER#v}/targets/ramips/mt7621/packages/packages.adb
+          https://downloads.immortalwrt.org/releases/${IWRT_VER#v}/packages/mipsel_24kc/base/packages.adb
+          https://downloads.immortalwrt.org/releases/${IWRT_VER#v}/packages/mipsel_24kc/luci/packages.adb
+          https://downloads.immortalwrt.org/releases/${IWRT_VER#v}/packages/mipsel_24kc/packages/packages.adb
+          https://downloads.immortalwrt.org/releases/${IWRT_VER#v}/packages/mipsel_24kc/routing/packages.adb
+          https://downloads.immortalwrt.org/releases/${IWRT_VER#v}/packages/mipsel_24kc/telephony/packages.adb
+          SRCEOF
+          # 2. 配置 LAN 口静态网络参数（旁路由）
           uci set network.lan.proto='static'
           uci set network.lan.ipaddr='192.168.1.111'
           uci set network.lan.netmask='255.255.255.0'
           uci set network.lan.gateway='192.168.1.1'
           uci set network.lan.dns='192.168.1.1'
-          # 2. 完全关闭 LAN 口 DHCP 服务（避免与主路由冲突）
+          # 3. 完全关闭 LAN 口 DHCP 服务（避免与主路由冲突）
           uci set dhcp.lan.ignore='1'
-          # 3. 提交配置永久生效
+          # 4. 提交配置永久生效
           uci commit network
           uci commit dhcp
           exit 0
           EOF
           chmod 755 openwrt/files/etc/uci-defaults/99-setup-bypass-router
-          echo "First-boot script installed:"
+          echo "=== First-boot script installed ==="
           cat openwrt/files/etc/uci-defaults/99-setup-bypass-router
+          # sanity: the device script must contain literal official URLs, no unresolved ${...}
+          if grep -q '\${IWRT_VER' openwrt/files/etc/uci-defaults/99-setup-bypass-router; then
+            echo "ERROR: version variable did not expand in first-boot script"
+            exit 1
+          fi
 
       - name: Prepare kernel source and apply SD card fixes
         run: |
