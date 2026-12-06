@@ -54,10 +54,40 @@ jobs:
             exit 1
           fi
           echo "Squashfs rootfs verified OK"
+          # Verify all SD-card + filesystem drivers are really built into the image.
+          for sym in CONFIG_PACKAGE_kmod-mmc CONFIG_PACKAGE_kmod-sdhci \
+                     CONFIG_PACKAGE_kmod-sdhci-mt7620 CONFIG_PACKAGE_kmod-fs-ext4 \
+                     CONFIG_PACKAGE_kmod-fs-f2fs CONFIG_PACKAGE_kmod-lib-crc16 \
+                     CONFIG_PACKAGE_kmod-crypto-hash CONFIG_PACKAGE_kmod-crypto-crc32 \
+                     CONFIG_PACKAGE_kmod-nls-base CONFIG_PACKAGE_block-mount \
+                     CONFIG_PACKAGE_fstools; do
+            if ! grep -q "^${sym}=y" .config; then
+              echo "ERROR: $sym is not =y - SD card will not work out of the box"
+              grep -i "$sym" .config
+              exit 1
+            fi
+          done
+          echo "All SD + EXT4 + F2FS drivers verified =y"
 
-      - name: Install first-boot bypass-router setup script
+      - name: Prepare files (official apk repos + first-boot script)
         run: |
-          # uci-defaults runs once on first boot, then renames itself to .done
+          # --- Pin official apk repositories into the image ---
+          # `apk update` works out of the box. The third-party mirror
+          # (vsean) shipped a dead "video" feed that broke every update;
+          # official has no video feed at all, so ship only the real 6.
+          mkdir -p openwrt/files/etc/apk/repositories.d
+          cat > openwrt/files/etc/apk/repositories.d/distfeeds.list <<EOF
+          https://downloads.immortalwrt.org/releases/${IWRT_VER#v}/targets/ramips/mt7621/packages/packages.adb
+          https://downloads.immortalwrt.org/releases/${IWRT_VER#v}/packages/mipsel_24kc/base/packages.adb
+          https://downloads.immortalwrt.org/releases/${IWRT_VER#v}/packages/mipsel_24kc/luci/packages.adb
+          https://downloads.immortalwrt.org/releases/${IWRT_VER#v}/packages/mipsel_24kc/packages/packages.adb
+          https://downloads.immortalwrt.org/releases/${IWRT_VER#v}/packages/mipsel_24kc/routing/packages.adb
+          https://downloads.immortalwrt.org/releases/${IWRT_VER#v}/packages/mipsel_24kc/telephony/packages.adb
+          EOF
+          echo "=== Pinned official repos ==="
+          cat openwrt/files/etc/apk/repositories.d/distfeeds.list
+
+          # --- uci-defaults runs once on first boot, then renames to .done ---
           mkdir -p openwrt/files/etc/uci-defaults
           cat > openwrt/files/etc/uci-defaults/99-setup-bypass-router <<'EOF'
           #!/bin/sh
@@ -161,15 +191,4 @@ jobs:
         with:
           name: immortalwrt-${{ env.IWRT_VER }}-thunder_timecloud-CMD48fix-SD25MHz
           path: artifacts/*
-          retention-days: 30
-
-      # SD drivers are NOT installed into the image (=m in firmware.config),
-      # but the patched kmod .apk files are uploaded here for manual install.
-      - name: Upload patched packages (SD kmods, not preinstalled)
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: immortalwrt-${{ env.IWRT_VER }}-mt7621-patched-packages
-          path: openwrt/bin/targets/ramips/mt7621/packages/*.apk
-          if-no-files-found: ignore
           retention-days: 30
