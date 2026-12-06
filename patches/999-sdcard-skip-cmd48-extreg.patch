@@ -1,0 +1,37 @@
+From: Custom patch for MT7621 SD card compatibility
+Subject: mmc: sd: skip CMD48 extension register probe
+
+The SD extension register probe introduced in kernel 6.6 sends CMD48
+to read 512 bytes of general info. On MediaTek MT7621/MT76x8 platforms
+using the mtk-sd host driver, the DMA engine fails to complete this
+512-byte transfer, causing:
+
+  msdc0 -> XXX CMD<48> wait xfer_done<512> timeout!!
+  mmc0: error -145 reading general info of SD ext reg
+  mmc0: error -145 whilst initialising SD card
+
+The card then never gets a /dev/mmcblk0 device node.
+
+The extension registers only provide optional power-management and
+performance-tuning features; skipping them has no impact on normal
+SD card read/write. This patch makes sd_read_ext_regs() a no-op so
+the card initializes with the standard CMD0/8/55/41/2/3/9/7 path.
+
+Applies to: Linux 6.12.x (ImmortalWrt 25.12.2)
+
+--- a/drivers/mmc/core/sd.c
++++ b/drivers/mmc/core/sd.c
+@@ -1231,6 +1231,12 @@ static int sd_read_ext_regs(struct mmc_card *card)
+ 	int err, i;
+ 	u8 num_ext, *gen_info_buf;
+ 	u16 rev, len, next_ext_addr;
+ 
++	/* Skip CMD48 extension register probe: MT7621 mtk-sd DMA cannot
++	 * complete the 512-byte CMD48 read, which aborts card init.
++	 * Extension registers are optional; safe to ignore.
++	 */
++	return 0;
++
+ 	if (mmc_host_is_spi(card->host))
+ 		return 0;
+ 
