@@ -111,23 +111,31 @@ jobs:
           echo "First-boot script installed:"
           cat openwrt/files/etc/uci-defaults/99-setup-bypass-router
 
-      - name: Prepare kernel source and apply CMD48 fix
+      - name: Prepare kernel source and apply SD card fixes
         run: |
           cd openwrt
           # Download and unpack the kernel source tree so sd.c exists
           make target/linux/download -j$(nproc)
           make target/linux/prepare -j$(nproc)
-          # Apply the fix (robust text replacement, version-independent)
+          # Apply both fixes (CMD48 no-op + force default speed 25MHz)
           python3 ../custom/patches/apply_cmd48_fix.py .
-          # Verify the patch actually landed - locate sd.c dynamically
+          # Verify BOTH fixes landed - locate sd.c dynamically
           SD_C=$(find build_dir -path '*/drivers/mmc/core/sd.c' | head -1)
-          if [ -z "$SD_C" ] || ! grep -q "CMD48 fix for MT7621" "$SD_C"; then
+          if [ -z "$SD_C" ]; then
+            echo "ERROR: sd.c not found"
+            exit 1
+          fi
+          if ! grep -q "CMD48 fix for MT7621" "$SD_C"; then
             echo "ERROR: CMD48 patch did not apply"
             exit 1
           fi
-          echo "CMD48 patch verified OK: $SD_C"
+          if ! grep -q "MT7621 force default speed" "$SD_C"; then
+            echo "ERROR: default-speed (high-speed disable) patch did not apply"
+            exit 1
+          fi
+          echo "CMD48 + default-speed patches verified OK: $SD_C"
 
-      - name: Apply SD clock downclock 50MHz to 25MHz
+      - name: Apply SD device-tree clock downclock (50MHz -> 25MHz fallback)
         run: |
           cd openwrt
           # Lower the MT7621 SD controller max frequency. This switches
