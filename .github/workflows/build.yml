@@ -30,7 +30,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential clang flex bison g++ gawk gcc-multilib g++-multilib \
             gettext git libncurses-dev libssl-dev python3 python3-setuptools \
-            rsync unzip zlib1g-dev file wget xz-utils curl qemu-utils
+            rsync unzip zlib1g-dev file wget xz-utils curl qemu-utils squashfs-tools
 
       - name: Clone ImmortalWrt ${{ env.IWRT_VER }}
         run: |
@@ -131,6 +131,38 @@ jobs:
              openwrt/files/etc/config/
           echo "=== Harbor File embedded into files/ overlay ==="
           find openwrt/files -iname '*harbor*' | head -20
+
+          # =====================================================================
+          # B. Embed luci-app-run (RUN installer) into files/ overlay.
+          # Why: it is a third-party LUCI_PKGARCH:=all package. In the 12-07
+          # apk build its =y symbol passed defconfig but the app was absent
+          # from the flashed image. Embedding the real files under files/
+          # makes base-files merge them into rootfs unconditionally, no
+          # matter how the apk packaging path behaves. We KEEP the =y symbol
+          # as a double safety net.
+          # =====================================================================
+          RUNSRC=/tmp/luci-app-run-src/luci-app-run
+          if [ ! -f "$RUNSRC/root/usr/libexec/rpcd/luci-app-run" ]; then
+            echo "ERROR: luci-app-run source missing - cannot embed overlay"
+            exit 1
+          fi
+          mkdir -p openwrt/files/etc/rpcd.d \
+                   openwrt/files/usr/libexec/rpcd \
+                   openwrt/files/usr/share/luci/menu.d \
+                   openwrt/files/usr/share/rpcd/acl.d \
+                   openwrt/files/www/cgi-bin \
+                   openwrt/files/www/luci-static/resources/view/run
+          cp "$RUNSRC/root/etc/rpcd.d/luci-app-run.json" openwrt/files/etc/rpcd.d/
+          cp "$RUNSRC/root/usr/libexec/rpcd/luci-app-run" openwrt/files/usr/libexec/rpcd/
+          cp "$RUNSRC/root/usr/share/luci/menu.d/luci-app-run.json" openwrt/files/usr/share/luci/menu.d/
+          cp "$RUNSRC/root/usr/share/rpcd/acl.d/luci-app-run.json" openwrt/files/usr/share/rpcd/acl.d/
+          cp "$RUNSRC/root/www/cgi-bin/luci-app-run-upload" openwrt/files/www/cgi-bin/
+          cp "$RUNSRC/htdocs/luci-static/resources/view/run/index.js" openwrt/files/www/luci-static/resources/view/run/
+          cp "$RUNSRC/htdocs/luci-static/resources/view/run/i18n.json" openwrt/files/www/luci-static/resources/view/run/
+          chmod 755 openwrt/files/usr/libexec/rpcd/luci-app-run \
+                    openwrt/files/www/cgi-bin/luci-app-run-upload
+          echo "=== luci-app-run embedded into files/ overlay ==="
+          find openwrt/files -iname '*run*' | head -20
 
           # --- Pin vsean apk repositories into the image (image default) ---
           # User requires all 7 mirrors.vsean.net repos (incl. the kmods repo).
@@ -249,25 +281,47 @@ jobs:
         id: collect
         run: |
           mkdir -p artifacts
-          # --- Verify Harbor File actually landed in the assembled rootfs ---
-          # This is the check that was missing in the 12-07 build, where the
-          # =y symbol passed defconfig but the app was absent from the image.
-          ROOTFS=$(find openwrt/build_dir -maxdepth 2 -type d -name 'root-ramips' | head -1)
-          if [ -z "$ROOTFS" ]; then
-            echo "ERROR: rootfs assemble dir not found - cannot verify Harbor File"
-            exit 1
-          fi
-          for f in usr/lib/lua/luci/controller/harbor_file.lua \
+          # --- Verify bundled LuCI apps landed in a REAL image packaging dir ---
+          # apk builds can use per-device rootfs: the sysupgrade image is packed
+          # from build_dir/target-*/target-dir-<hash>, NOT root-ramips. OpenWrt
+          # merges files/ overlay into the real packaging dir (image.mk:423
+          # prepare_rootfs), so scan ALL candidate dirs and pass if any single
+          # one contains every key file. This kills the "verify passed but the
+          # flashed image lacks the app" class of bug for good.
+          RUN_HARBOR_FILES="usr/libexec/rpcd/luci-app-run \
+                   usr/share/luci/menu.d/luci-app-run.json \
+                   usr/share/rpcd/acl.d/luci-app-run.json \
+                   www/cgi-bin/luci-app-run-upload \
+                   www/luci-static/resources/view/run/index.js \
+                   usr/lib/lua/luci/controller/harbor_file.lua \
                    usr/lib/lua/luci/view/harbor_file/index.htm \
                    www/luci-static/resources/harbor_file/jquery.min.js \
-                   etc/config/harbor_file; do
-            if [ ! -f "$ROOTFS/$f" ]; then
-              echo "ERROR: Harbor File missing from rootfs: $ROOTFS/$f"
-              find "$ROOTFS" -iname '*harbor*' | head -20
-              exit 1
+                   etc/config/harbor_file"
+          VERIFIED_ROOTFS=""
+          for ROOTFS in $(find openwrt/build_dir -maxdepth 5 -type d \
+                          \( -name 'root-ramips' -o -name 'target-dir-*' \) 2>/dev/null); do
+            MISSING=""
+            for f in $RUN_HARBOR_FILES; do
+              [ -f "$ROOTFS/$f" ] || MISSING="$MISSING $f"
+            done
+            if [ -z "$MISSING" ]; then
+              VERIFIED_ROOTFS="$ROOTFS"
+              break
             fi
           done
-          echo "Harbor File verified in rootfs OK ($ROOTFS)"
+          if [ -z "$VERIFIED_ROOTFS" ]; then
+            echo "ERROR: no rootfs packaging dir contains ALL RUN + Harbor files"
+            echo "Candidate dirs found:"
+            find openwrt/build_dir -maxdepth 5 -type d \
+              \( -name 'root-ramips' -o -name 'target-dir-*' -o -name 'root.orig-*' \) | head -20
+            echo "Missing-file report (first candidate):"
+            ROOTFS=$(find openwrt/build_dir -maxdepth 5 -type d -name 'root-ramips' | head -1)
+            for f in $RUN_HARBOR_FILES; do
+              if [ -n "$ROOTFS" ] && [ -f "$ROOTFS/$f" ]; then echo "  OK   $f"; else echo "  MISS $f"; fi
+            done
+            exit 1
+          fi
+          echo "luci-app-run + Harbor File verified in rootfs OK ($VERIFIED_ROOTFS)"
           echo "=== Firmware image sizes (firmware partition limit = 16064 KiB) ==="
           for f in openwrt/bin/targets/ramips/mt7621/*sysupgrade*; do
             [ -f "$f" ] || continue
@@ -285,6 +339,27 @@ jobs:
           # Only one device is built here, so this is safe.
           FW=$(find openwrt/bin/targets/ramips/mt7621/ \
             -maxdepth 1 -type f -name '*sysupgrade*' | head -1)
+          # --- FINAL防线: verify RUN/Harbor inside the actual packed image ---
+          # Search every place a standalone squashfs may live (build_dir and bin).
+          # If found, unpack and MUST pass; if the build keeps no standalone
+          # squashfs, the rootfs-dir check above is the authoritative fallback.
+          SQUASH=$(find openwrt/build_dir openwrt/bin/targets/ramips/mt7621 \
+            -type f \( -name '*.squashfs' -o -name 'root.squashfs' \) 2>/dev/null | head -1)
+          if [ -n "$SQUASH" ] && command -v unsquashfs >/dev/null 2>&1; then
+            echo "Verifying bundled apps in final image: $SQUASH"
+            unsquashfs -l "$SQUASH" 2>/dev/null > /tmp/squash-list.txt
+            if ! grep -q 'usr/share/luci/menu.d/luci-app-run.json' /tmp/squash-list.txt; then
+              echo "ERROR: luci-app-run NOT found in final squashfs image!"
+              exit 1
+            fi
+            if ! grep -q 'usr/lib/lua/luci/controller/harbor_file.lua' /tmp/squash-list.txt; then
+              echo "ERROR: Harbor File NOT found in final squashfs image!"
+              exit 1
+            fi
+            echo "FINAL IMAGE CHECK OK: RUN + Harbor both present in squashfs"
+          else
+            echo "NOTE: no standalone .squashfs to unpack; rootfs-dir verification stands ($VERIFIED_ROOTFS)"
+          fi
           if [ -z "$FW" ]; then
             echo "ERROR: sysupgrade firmware not found"
             if find openwrt/bin/targets/ramips/mt7621/ -maxdepth 1 -name '*initramfs*' | grep -q .; then
