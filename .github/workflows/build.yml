@@ -99,27 +99,55 @@ jobs:
           done
           echo "All SD + EXT4 + F2FS + zram + USB + LuCI apps verified =y"
 
-      - name: Prepare files (official apk repos + first-boot script)
+      - name: Prepare files (vsean apk repos + Harbor File overlay + first-boot script)
         run: |
-          # --- Pin official apk repositories into the image ---
-          # NOTE: writing files/etc/apk/repositories.d/distfeeds.list here alone is
-          # NOT enough - OpenWrt's base-files regenerates distfeeds.list during
-          # image assembly from the feeds config, overwriting our copy with the
-          # third-party mirror (vsean). That mirror shipped a dead "video" feed
-          # which broke every `apk update`. So the REAL fix is in the first-boot
-          # script below, which rewrites distfeeds.list on every first boot AND
-          # after every factory reset (uci-defaults re-runs on firstboot).
-          # We still drop a copy here as a best-effort default image state.
+          # =====================================================================
+          # A. Embed luci-app-harbor-file into files/ overlay (THE REAL FIX).
+          # Why: on ImmortalWrt 25.12 (apk), a third-party LUCI_PKGARCH:=all
+          # package marked =y in .config can be skipped during image assembly
+          # even though CONFIG_PACKAGE_luci-app-harbor-file=y passes defconfig.
+          # That is exactly what happened in the 2026-12-07 build: luci-compat
+          # got installed but luci-app-harbor-file itself was absent from the
+          # rootfs. Anything placed under files/ is merged into rootfs by
+          # base-files unconditionally, so embedding the app files here
+          # guarantees the menu shows up regardless of the apk packaging path.
+          # We KEEP CONFIG_PACKAGE_luci-app-harbor-file=y as a double safety net.
+          # =====================================================================
+          if [ ! -d /tmp/harbor-file-src/htdocs ]; then
+            echo "ERROR: harbor-file source missing - cannot embed overlay"
+            exit 1
+          fi
+          mkdir -p openwrt/files/usr/lib/lua/luci/controller \
+                   openwrt/files/usr/lib/lua/luci/view/harbor_file \
+                   openwrt/files/www/luci-static/resources/harbor_file \
+                   openwrt/files/etc/config
+          cp /tmp/harbor-file-src/luasrc/controller/harbor_file.lua \
+             openwrt/files/usr/lib/lua/luci/controller/
+          cp /tmp/harbor-file-src/luasrc/view/harbor_file/index.htm \
+             openwrt/files/usr/lib/lua/luci/view/harbor_file/
+          cp -r /tmp/harbor-file-src/htdocs/luci-static/resources/harbor_file/. \
+                openwrt/files/www/luci-static/resources/harbor_file/
+          cp /tmp/harbor-file-src/root/etc/config/harbor_file \
+             openwrt/files/etc/config/
+          echo "=== Harbor File embedded into files/ overlay ==="
+          find openwrt/files -iname '*harbor*' | head -20
+
+          # --- Pin vsean apk repositories into the image (image default) ---
+          # User requires all 7 mirrors.vsean.net repos (incl. the kmods repo).
+          # base-files regenerates distfeeds.list during image assembly, so the
+          # authoritative copy is the first-boot script below; this is the
+          # best-effort default image state.
           mkdir -p openwrt/files/etc/apk/repositories.d
           cat > openwrt/files/etc/apk/repositories.d/distfeeds.list <<EOF
-          https://downloads.immortalwrt.org/releases/${IWRT_VER#v}/targets/ramips/mt7621/packages/packages.adb
-          https://downloads.immortalwrt.org/releases/${IWRT_VER#v}/packages/mipsel_24kc/base/packages.adb
-          https://downloads.immortalwrt.org/releases/${IWRT_VER#v}/packages/mipsel_24kc/luci/packages.adb
-          https://downloads.immortalwrt.org/releases/${IWRT_VER#v}/packages/mipsel_24kc/packages/packages.adb
-          https://downloads.immortalwrt.org/releases/${IWRT_VER#v}/packages/mipsel_24kc/routing/packages.adb
-          https://downloads.immortalwrt.org/releases/${IWRT_VER#v}/packages/mipsel_24kc/telephony/packages.adb
+          https://mirrors.vsean.net/openwrt/releases/${IWRT_VER#v}/targets/ramips/mt7621/packages/packages.adb
+          https://mirrors.vsean.net/openwrt/releases/${IWRT_VER#v}/packages/mipsel_24kc/base/packages.adb
+          https://mirrors.vsean.net/openwrt/releases/${IWRT_VER#v}/targets/ramips/mt7621/kmods/6.12.103-1-6a2bf6a139096c2bbdc3e52f4b809523/packages.adb
+          https://mirrors.vsean.net/openwrt/releases/${IWRT_VER#v}/packages/mipsel_24kc/luci/packages.adb
+          https://mirrors.vsean.net/openwrt/releases/${IWRT_VER#v}/packages/mipsel_24kc/packages/packages.adb
+          https://mirrors.vsean.net/openwrt/releases/${IWRT_VER#v}/packages/mipsel_24kc/routing/packages.adb
+          https://mirrors.vsean.net/openwrt/releases/${IWRT_VER#v}/packages/mipsel_24kc/telephony/packages.adb
           EOF
-          echo "=== Pinned official repos (image default) ==="
+          echo "=== Pinned vsean repos (image default) ==="
           cat openwrt/files/etc/apk/repositories.d/distfeeds.list
 
           # --- uci-defaults runs on first boot AND after factory reset ---
@@ -129,16 +157,18 @@ jobs:
           cat > openwrt/files/etc/uci-defaults/99-setup-bypass-router <<EOF
           #!/bin/sh
           # 首次启动/恢复出厂后自动执行，执行后系统自动加 .done 后缀
-          # 1. 固化官方 apk 源（构建阶段 base-files 会把 distfeeds.list 覆盖成 vsean，
-          #    所以必须在这里重写；官方源没有 video 坏源，apk update 一次通过）
+          # 1.固化 vsean 镜像 apk 源（共 7 个，含 kmods 内核模块源）。
+          #    构建阶段 base-files 会重写 distfeeds.list，所以必须在这里覆盖。
+          #    首启 + 每次恢复出厂后都会执行，确保 apk update 用用户指定的源。
           mkdir -p /etc/apk/repositories.d
           cat > /etc/apk/repositories.d/distfeeds.list <<SRCEOF
-          https://downloads.immortalwrt.org/releases/${IWRT_VER#v}/targets/ramips/mt7621/packages/packages.adb
-          https://downloads.immortalwrt.org/releases/${IWRT_VER#v}/packages/mipsel_24kc/base/packages.adb
-          https://downloads.immortalwrt.org/releases/${IWRT_VER#v}/packages/mipsel_24kc/luci/packages.adb
-          https://downloads.immortalwrt.org/releases/${IWRT_VER#v}/packages/mipsel_24kc/packages/packages.adb
-          https://downloads.immortalwrt.org/releases/${IWRT_VER#v}/packages/mipsel_24kc/routing/packages.adb
-          https://downloads.immortalwrt.org/releases/${IWRT_VER#v}/packages/mipsel_24kc/telephony/packages.adb
+          https://mirrors.vsean.net/openwrt/releases/${IWRT_VER#v}/targets/ramips/mt7621/packages/packages.adb
+          https://mirrors.vsean.net/openwrt/releases/${IWRT_VER#v}/packages/mipsel_24kc/base/packages.adb
+          https://mirrors.vsean.net/openwrt/releases/${IWRT_VER#v}/targets/ramips/mt7621/kmods/6.12.103-1-6a2bf6a139096c2bbdc3e52f4b809523/packages.adb
+          https://mirrors.vsean.net/openwrt/releases/${IWRT_VER#v}/packages/mipsel_24kc/luci/packages.adb
+          https://mirrors.vsean.net/openwrt/releases/${IWRT_VER#v}/packages/mipsel_24kc/packages/packages.adb
+          https://mirrors.vsean.net/openwrt/releases/${IWRT_VER#v}/packages/mipsel_24kc/routing/packages.adb
+          https://mirrors.vsean.net/openwrt/releases/${IWRT_VER#v}/packages/mipsel_24kc/telephony/packages.adb
           SRCEOF
           # 2. 配置 LAN 口静态网络参数（旁路由）
           uci set network.lan.proto='static'
@@ -156,7 +186,7 @@ jobs:
           chmod 755 openwrt/files/etc/uci-defaults/99-setup-bypass-router
           echo "=== First-boot script installed ==="
           cat openwrt/files/etc/uci-defaults/99-setup-bypass-router
-          # sanity: the device script must contain literal official URLs, no unresolved ${...}
+          # sanity: the device script must contain literal vsean URLs, no unresolved ${...}
           if grep -q '\${IWRT_VER' openwrt/files/etc/uci-defaults/99-setup-bypass-router; then
             echo "ERROR: version variable did not expand in first-boot script"
             exit 1
@@ -219,6 +249,25 @@ jobs:
         id: collect
         run: |
           mkdir -p artifacts
+          # --- Verify Harbor File actually landed in the assembled rootfs ---
+          # This is the check that was missing in the 12-07 build, where the
+          # =y symbol passed defconfig but the app was absent from the image.
+          ROOTFS=$(find openwrt/build_dir -maxdepth 2 -type d -name 'root-ramips' | head -1)
+          if [ -z "$ROOTFS" ]; then
+            echo "ERROR: rootfs assemble dir not found - cannot verify Harbor File"
+            exit 1
+          fi
+          for f in usr/lib/lua/luci/controller/harbor_file.lua \
+                   usr/lib/lua/luci/view/harbor_file/index.htm \
+                   www/luci-static/resources/harbor_file/jquery.min.js \
+                   etc/config/harbor_file; do
+            if [ ! -f "$ROOTFS/$f" ]; then
+              echo "ERROR: Harbor File missing from rootfs: $ROOTFS/$f"
+              find "$ROOTFS" -iname '*harbor*' | head -20
+              exit 1
+            fi
+          done
+          echo "Harbor File verified in rootfs OK ($ROOTFS)"
           echo "=== Firmware image sizes (firmware partition limit = 16064 KiB) ==="
           for f in openwrt/bin/targets/ramips/mt7621/*sysupgrade*; do
             [ -f "$f" ] || continue
