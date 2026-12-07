@@ -85,9 +85,10 @@ jobs:
                      CONFIG_PACKAGE_kmod-crypto-hash CONFIG_PACKAGE_kmod-crypto-crc32 \
                      CONFIG_PACKAGE_kmod-nls-base CONFIG_PACKAGE_block-mount \
                      CONFIG_PACKAGE_fstools CONFIG_PACKAGE_kmod-zram \
-                     CONFIG_PACKAGE_zram-swap CONFIG_PACKAGE_kmod-usb-storage \
+                     CONFIG_PACKAGE_zram-swap CONFIG_PACKAGE_kmod-usb3 \
+                     CONFIG_PACKAGE_kmod-usb-xhci-mtk CONFIG_PACKAGE_kmod-usb-storage \
                      CONFIG_PACKAGE_kmod-usb-storage-uas CONFIG_PACKAGE_kmod-fs-vfat \
-                     CONFIG_PACKAGE_kmod-fs-exfat CONFIG_PACKAGE_kmod-fs-ntfs \
+                     CONFIG_PACKAGE_kmod-fs-exfat CONFIG_PACKAGE_kmod-fs-ntfs3 \
                      CONFIG_PACKAGE_luci-app-run CONFIG_PACKAGE_luci-app-harbor-file \
                      CONFIG_PACKAGE_luci-compat; do
             if ! grep -q "^${sym}=y" .config; then
@@ -97,12 +98,6 @@ jobs:
             fi
           done
           echo "All SD + EXT4 + F2FS + zram + USB + LuCI apps verified =y"
-
-          # Verify luci-app-run package is actually discoverable after feed link
-          if ! grep -q 'luci-app-run' .config.packages 2>/dev/null && \
-             ! make -s package/luci-app-run/val 2>/dev/null | grep -q 'luci-app-run'; then
-            echo "WARN: could not confirm luci-app-run package target via val; build will still try"
-          fi
 
       - name: Prepare files (official apk repos + first-boot script)
         run: |
