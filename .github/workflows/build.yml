@@ -54,16 +54,21 @@ jobs:
           echo "luci-app-run linked into package/:"
           ls -l package/luci-app-run/Makefile
 
-          # --- Third-party LuCI app: luci-app-harbor-file (Windows-style file manager) ---
-          # Repo ROOT is the package itself (Makefile at root), from destan19/luci-app-harbor-file.
+          # --- Third-party LuCI app: luci-app-harbor-file (GUI intentionally NOT built) ---
+          # We still clone it so `make defconfig` recognises the
+          # CONFIG_PACKAGE_luci-app-harbor-file symbol and our =n check below
+          # is meaningful. The package itself is NOT selected (=n in
+          # firmware.config), so NO Harbor GUI file lands in the firmware.
+          # User installs the GUI later as an APK via the RUN installer,
+          # together with the zh-cn language package. Only its dependency
+          # luci-compat is kept =y in firmware.config.
           git clone --depth 1 https://github.com/destan19/luci-app-harbor-file.git /tmp/harbor-file-src
           if [ ! -f /tmp/harbor-file-src/Makefile ]; then
             echo "ERROR: luci-app-harbor-file source layout unexpected"
             exit 1
           fi
           ln -s /tmp/harbor-file-src package/luci-app-harbor-file
-          echo "luci-app-harbor-file linked into package/:"
-          ls -l package/luci-app-harbor-file/Makefile
+          echo "luci-app-harbor-file source present (=n, NOT built into image)"
 
       - name: Install custom config
         run: |
@@ -89,7 +94,7 @@ jobs:
                      CONFIG_PACKAGE_kmod-usb-xhci-mtk CONFIG_PACKAGE_kmod-usb-storage \
                      CONFIG_PACKAGE_kmod-usb-storage-uas CONFIG_PACKAGE_kmod-fs-vfat \
                      CONFIG_PACKAGE_kmod-fs-exfat CONFIG_PACKAGE_kmod-fs-ntfs3 \
-                     CONFIG_PACKAGE_luci-app-run CONFIG_PACKAGE_luci-app-harbor-file \
+                     CONFIG_PACKAGE_luci-app-run \
                      CONFIG_PACKAGE_luci-compat; do
             if ! grep -q "^${sym}=y" .config; then
               echo "ERROR: $sym is not =y - SD / zram / USB / LuCI apps will not work out of the box"
@@ -97,43 +102,26 @@ jobs:
               exit 1
             fi
           done
-          echo "All SD + EXT4 + F2FS + zram + USB + LuCI apps verified =y"
-
-      - name: Prepare files (vsean apk repos + Harbor File overlay + first-boot script)
-        run: |
-          # =====================================================================
-          # A. Embed luci-app-harbor-file into files/ overlay (THE REAL FIX).
-          # Why: on ImmortalWrt 25.12 (apk), a third-party LUCI_PKGARCH:=all
-          # package marked =y in .config can be skipped during image assembly
-          # even though CONFIG_PACKAGE_luci-app-harbor-file=y passes defconfig.
-          # That is exactly what happened in the 2026-12-07 build: luci-compat
-          # got installed but luci-app-harbor-file itself was absent from the
-          # rootfs. Anything placed under files/ is merged into rootfs by
-          # base-files unconditionally, so embedding the app files here
-          # guarantees the menu shows up regardless of the apk packaging path.
-          # We KEEP CONFIG_PACKAGE_luci-app-harbor-file=y as a double safety net.
-          # =====================================================================
-          if [ ! -d /tmp/harbor-file-src/htdocs ]; then
-            echo "ERROR: harbor-file source missing - cannot embed overlay"
+          # Harbor File GUI must be OFF - installed later as APK via RUN installer.
+          # defconfig writes either "CONFIG_...=n" or "# CONFIG_... is not set",
+          # so accept any form except an explicit "=y".
+          if grep -q '^CONFIG_PACKAGE_luci-app-harbor-file=y' .config; then
+            echo "ERROR: luci-app-harbor-file is =y - GUI should be installed later via RUN"
+            grep -i 'luci-app-harbor-file' .config
             exit 1
           fi
-          mkdir -p openwrt/files/usr/lib/lua/luci/controller \
-                   openwrt/files/usr/lib/lua/luci/view/harbor_file \
-                   openwrt/files/www/luci-static/resources/harbor_file \
-                   openwrt/files/etc/config
-          cp /tmp/harbor-file-src/luasrc/controller/harbor_file.lua \
-             openwrt/files/usr/lib/lua/luci/controller/
-          cp /tmp/harbor-file-src/luasrc/view/harbor_file/index.htm \
-             openwrt/files/usr/lib/lua/luci/view/harbor_file/
-          cp -r /tmp/harbor-file-src/htdocs/luci-static/resources/harbor_file/. \
-                openwrt/files/www/luci-static/resources/harbor_file/
-          cp /tmp/harbor-file-src/root/etc/config/harbor_file \
-             openwrt/files/etc/config/
-          echo "=== Harbor File embedded into files/ overlay ==="
-          find openwrt/files -iname '*harbor*' | head -20
+          echo "luci-app-harbor-file NOT selected (GUI via RUN installer later)"
+          echo "All SD + EXT4 + F2FS + zram + USB + LuCI apps verified =y; Harbor GUI off"
+
+      - name: Prepare files (vsean apk repos + RUN installer overlay + first-boot script)
+        run: |
+          # NOTE: Harbor File GUI is intentionally NOT embedded this round.
+          # Only its dependency luci-compat is kept (=y in firmware.config).
+          # The GUI will be installed by the user as an APK through the
+          # RUN installer (together with the zh-cn language package).
 
           # =====================================================================
-          # B. Embed luci-app-run (RUN installer) into files/ overlay.
+          # A. Embed luci-app-run (RUN installer) into files/ overlay.
           # Why: it is a third-party LUCI_PKGARCH:=all package. In the 12-07
           # apk build its =y symbol passed defconfig but the app was absent
           # from the flashed image. Embedding the real files under files/
@@ -288,12 +276,13 @@ jobs:
           # prepare_rootfs), so scan ALL candidate dirs and pass if any single
           # one contains every key file. This kills the "verify passed but the
           # flashed image lacks the app" class of bug for good.
-          RUN_HARBOR_FILES="usr/libexec/rpcd/luci-app-run \
+          REQUIRED_FILES="usr/libexec/rpcd/luci-app-run \
                    usr/share/luci/menu.d/luci-app-run.json \
                    usr/share/rpcd/acl.d/luci-app-run.json \
                    www/cgi-bin/luci-app-run-upload \
                    www/luci-static/resources/view/run/index.js \
-                   usr/lib/lua/luci/controller/harbor_file.lua \
+                   usr/lib/lua/luci/cbi.lua"
+          HARBOR_GUI_FILES="usr/lib/lua/luci/controller/harbor_file.lua \
                    usr/lib/lua/luci/view/harbor_file/index.htm \
                    www/luci-static/resources/harbor_file/jquery.min.js \
                    etc/config/harbor_file"
@@ -301,27 +290,35 @@ jobs:
           for ROOTFS in $(find openwrt/build_dir -maxdepth 5 -type d \
                           \( -name 'root-ramips' -o -name 'target-dir-*' \) 2>/dev/null); do
             MISSING=""
-            for f in $RUN_HARBOR_FILES; do
+            for f in $REQUIRED_FILES; do
               [ -f "$ROOTFS/$f" ] || MISSING="$MISSING $f"
             done
-            if [ -z "$MISSING" ]; then
+            # Harbor GUI must be absent (user installs it later via RUN installer)
+            LEFTOVER=""
+            for f in $HARBOR_GUI_FILES; do
+              [ -f "$ROOTFS/$f" ] && LEFTOVER="$LEFTOVER $f"
+            done
+            if [ -z "$MISSING" ] && [ -z "$LEFTOVER" ]; then
               VERIFIED_ROOTFS="$ROOTFS"
               break
             fi
           done
           if [ -z "$VERIFIED_ROOTFS" ]; then
-            echo "ERROR: no rootfs packaging dir contains ALL RUN + Harbor files"
+            echo "ERROR: no rootfs packaging dir has RUN + luci-compat AND is free of Harbor GUI"
             echo "Candidate dirs found:"
             find openwrt/build_dir -maxdepth 5 -type d \
               \( -name 'root-ramips' -o -name 'target-dir-*' -o -name 'root.orig-*' \) | head -20
-            echo "Missing-file report (first candidate):"
+            echo "File report (first candidate):"
             ROOTFS=$(find openwrt/build_dir -maxdepth 5 -type d -name 'root-ramips' | head -1)
-            for f in $RUN_HARBOR_FILES; do
-              if [ -n "$ROOTFS" ] && [ -f "$ROOTFS/$f" ]; then echo "  OK   $f"; else echo "  MISS $f"; fi
+            for f in $REQUIRED_FILES; do
+              if [ -n "$ROOTFS" ] && [ -f "$ROOTFS/$f" ]; then echo "  OK   $f"; else echo "  MISS $f (required)"; fi
+            done
+            for f in $HARBOR_GUI_FILES; do
+              if [ -n "$ROOTFS" ] && [ -f "$ROOTFS/$f" ]; then echo "  BAD  $f (Harbor GUI should NOT be in firmware)"; fi
             done
             exit 1
           fi
-          echo "luci-app-run + Harbor File verified in rootfs OK ($VERIFIED_ROOTFS)"
+          echo "luci-app-run + luci-compat (dep only) verified in rootfs OK ($VERIFIED_ROOTFS); Harbor GUI absent"
           echo "=== Firmware image sizes (firmware partition limit = 16064 KiB) ==="
           for f in openwrt/bin/targets/ramips/mt7621/*sysupgrade*; do
             [ -f "$f" ] || continue
@@ -339,7 +336,8 @@ jobs:
           # Only one device is built here, so this is safe.
           FW=$(find openwrt/bin/targets/ramips/mt7621/ \
             -maxdepth 1 -type f -name '*sysupgrade*' | head -1)
-          # --- FINAL防线: verify RUN/Harbor inside the actual packed image ---
+          # --- FINAL防线: verify RUN + luci-compat inside the actual packed image,
+          # and confirm Harbor GUI is absent. ---
           # Search every place a standalone squashfs may live (build_dir and bin).
           # If found, unpack and MUST pass; if the build keeps no standalone
           # squashfs, the rootfs-dir check above is the authoritative fallback.
@@ -352,11 +350,15 @@ jobs:
               echo "ERROR: luci-app-run NOT found in final squashfs image!"
               exit 1
             fi
-            if ! grep -q 'usr/lib/lua/luci/controller/harbor_file.lua' /tmp/squash-list.txt; then
-              echo "ERROR: Harbor File NOT found in final squashfs image!"
+            if ! grep -q 'usr/lib/lua/luci/cbi.lua' /tmp/squash-list.txt; then
+              echo "ERROR: luci-compat dependency NOT found in final squashfs image!"
               exit 1
             fi
-            echo "FINAL IMAGE CHECK OK: RUN + Harbor both present in squashfs"
+            if grep -q 'usr/lib/lua/luci/controller/harbor_file.lua' /tmp/squash-list.txt; then
+              echo "ERROR: Harbor GUI found in image but should be installed later via RUN!"
+              exit 1
+            fi
+            echo "FINAL IMAGE CHECK OK: RUN installer + luci-compat dep present, Harbor GUI absent in squashfs"
           else
             echo "NOTE: no standalone .squashfs to unpack; rootfs-dir verification stands ($VERIFIED_ROOTFS)"
           fi
